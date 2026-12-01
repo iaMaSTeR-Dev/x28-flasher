@@ -21,7 +21,10 @@ from common import fmt_eta, image_name, parse_mtd, sha256_file
 LAYOUT = Path(__file__).with_name("x28-mtd.txt")
 PARTIAL = "SHA256SUMS.partial"
 DEGRADED = "DEGRADED.json"
-BEST_EFFORT = {"expdb"}  # crash logs the running system rewrites; the download agent stops reading this one at 18 MiB (#284)
+# Non-critical partitions only: crash logs (expdb) and tail user storage (user_data),
+# whose end can overlap unreadable erased/BMT blocks on 1023 MiB NAND (#146).
+# All boot-chain, calibration, NVRAM, identity, modem, kernel, and rootfs partitions stay strict.
+BEST_EFFORT = frozenset({"expdb", "user_data"})
 CHUNK = 4 << 20  # one 20 MiB READ-FLASH came back at 18 MiB on this DA, twice; small reads also show which piece fails
 
 
@@ -52,11 +55,11 @@ class NeedsRestart(Exception):
 
 def read_whole(read, p, path, best_effort):
     """Read a partition into path. Returns the bytes really read: the full size, or for a best-effort partition the whole pieces
-    before the fault with the rest filled with 0xFF. Anything else short raises."""
+    before the fault with the rest filled with 0xFF. Zero bytes or non-best-effort short reads raise."""
     if read(p, path) and path.stat().st_size == p["size"]:
         return p["size"]
     good = path.stat().st_size if path.exists() else 0
-    if p["name"] not in best_effort or good >= p["size"]:
+    if p["name"] not in best_effort or good == 0 or good >= p["size"]:
         raise RuntimeError(f"read of {p['name']} failed or came back short; run again with the same --out to resume")
     with open(path, "ab") as f:
         f.write(b"\xff" * (p["size"] - good))
@@ -94,8 +97,13 @@ def write_backup(out, parts, read, verify=True, say=print, best_effort=BEST_EFFO
             note_degraded(out, p, good)
             with partial.open("a") as f:
                 f.write(f"{digest}  {rel}\n")
-            raise NeedsRestart(f"{p['name']}: only the first {good >> 20} of {p['size'] >> 20} MiB could be read (the rest is filled with 0xFF "
-                               "and noted). Power-cycle the router and run Backup again with the same folder to continue.")
+            if i < len(parts):
+                raise NeedsRestart(f"{p['name']}: only the first {good >> 20} of {p['size'] >> 20} MiB could be read (the rest is filled with 0xFF "
+                                   "and noted). Power-cycle the router and run Backup again with the same folder to continue.")
+            say(f"  degraded  {digest[:12]}   {p['name']}: read {good >> 20} of {p['size'] >> 20} MiB (rest filled with 0xFF and noted)")
+            sums.append((digest, rel))
+            finished += p["size"]
+            continue
         if verify:
             again = out / (name + ".verify")
             if read_whole(read, p, again, best_effort) != good or sha256_file(again) != digest:

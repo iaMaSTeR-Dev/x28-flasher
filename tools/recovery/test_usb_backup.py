@@ -97,6 +97,81 @@ class BackupTests(unittest.TestCase):
         self.assertFalse(usb_backup.read_chunked(failing, part, out, chunk=4, say=lambda m, **k: said.append(m)))
         self.assertIn("piece at +0x0", said[0])
 
+    def test_user_data_best_effort_last_partition_seals_without_restart(self):
+        mtd = (
+            'dev:    size   erasesize  name\n'
+            'mtd0: 00000040 00040000 "alpha"\n'
+            'mtd1: 00000040 00040000 "user_data"\n'
+        )
+        parts = common.parse_mtd(mtd)
+
+        def read(p, path):
+            if p["name"] == "user_data":
+                Path(path).write_bytes(b"u" * 0x30)  # trailing tail unreadable
+                return False
+            Path(path).write_bytes((p["name"].encode() * 64)[:p["size"]])
+            return True
+
+        sums = usb_backup.write_backup(self.out, parts, read, say=lambda *_: None)
+        self.assertEqual(len(sums), 2)
+        self.assertEqual(
+            (self.out / "images" / common.image_name(parts[1])).read_bytes(),
+            b"u" * 0x30 + b"\xff" * 0x10,
+        )
+        archive = usb_backup.seal(self.out, sums, mtd)
+        table = common.backup_table(self.out)
+        self.assertEqual([p["name"] for p in table], ["alpha", "user_data"])
+        self.assertEqual(common.sha256_file(table[1]["image"]), table[1]["sha256"])
+        self.assertIn("user_data: bytes 0x30..0x40 not read", (self.out / "BACKUP-NOTES.txt").read_text())
+        self.assertTrue(archive.is_file())
+
+    def test_best_effort_zero_bytes_read_raises(self):
+        parts = common.parse_mtd('dev:    size   erasesize  name\nmtd0: 00000040 00040000 "user_data"\n')
+
+        def read_zero(p, path):
+            Path(path).write_bytes(b"")
+            return False
+
+        with self.assertRaisesRegex(RuntimeError, "short"):
+            usb_backup.write_backup(self.out, parts, read_zero, say=lambda *_: None)
+
+    def test_critical_partition_short_read_still_raises(self):
+        parts = common.parse_mtd('dev:    size   erasesize  name\nmtd0: 00000040 00040000 "nvram"\n')
+
+        def read_short(p, path):
+            Path(path).write_bytes(b"n" * 0x10)
+            return False
+
+        with self.assertRaisesRegex(RuntimeError, "short"):
+            usb_backup.write_backup(self.out, parts, read_short, say=lambda *_: None)
+
+    def test_degraded_last_partition_note_mentions_all_degraded_partitions(self):
+        mtd = (
+            'dev:    size   erasesize  name\n'
+            'mtd0: 00000040 00040000 "expdb"\n'
+            'mtd1: 00000040 00040000 "nvram"\n'
+            'mtd2: 00000040 00040000 "user_data"\n'
+        )
+        parts = common.parse_mtd(mtd)
+
+        def read(p, path):
+            if p["name"] == "expdb":
+                Path(path).write_bytes(b"e" * 0x10)
+                return False
+            if p["name"] == "user_data":
+                Path(path).write_bytes(b"u" * 0x20)
+                return False
+            Path(path).write_bytes((p["name"].encode() * 64)[:p["size"]])
+            return True
+
+        with self.assertRaises(usb_backup.NeedsRestart):
+            usb_backup.write_backup(self.out, parts, read, say=lambda *_: None)
+        sums = usb_backup.write_backup(self.out, parts, read, say=lambda *_: None)
+        usb_backup.seal(self.out, sums, mtd)
+        notes = (self.out / "BACKUP-NOTES.txt").read_text()
+        self.assertIn("expdb: bytes 0x10..0x40 not read", notes)
+        self.assertIn("user_data: bytes 0x20..0x40 not read", notes)
+
     def test_bundled_layout_is_the_pinned_x28_layout(self):
         import restore_entry
         parts = common.parse_mtd(usb_backup.LAYOUT.read_text())
